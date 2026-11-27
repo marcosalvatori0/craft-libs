@@ -183,6 +183,24 @@ impl<R: Read + Seek> SeekableArchive<R> {
         Ok(Some(file.is_dir()))
     }
 
+    /// The Unix mode bits stored for the entry at `index`, when the archive recorded them.
+    pub fn entry_unix_mode(&mut self, index: usize) -> Result<Option<u32>, Error> {
+        if index >= self.zip.len() {
+            return Ok(None);
+        }
+        let file = self.zip.by_index_raw(index).map_err(|error| Error::NotZip(error.to_string()))?;
+        Ok(file.unix_mode())
+    }
+
+    /// Whether the entry at `index` is a symbolic link according to its Unix mode bits.
+    pub fn entry_is_symlink(&mut self, index: usize) -> Result<Option<bool>, Error> {
+        if index >= self.zip.len() {
+            return Ok(None);
+        }
+        let file = self.zip.by_index_raw(index).map_err(|error| Error::NotZip(error.to_string()))?;
+        Ok(Some(file.unix_mode().is_some_and(|mode| mode & 0o170000 == 0o120000)))
+    }
+
     /// Declared decoded and compressed sizes at `index`, without name lookup.
     pub fn entry_sizes(&mut self, index: usize) -> Result<Option<(u64, u64)>, Error> {
         if index >= self.zip.len() {
@@ -448,6 +466,30 @@ mod tests {
         assert!(reader.read_to_end(&mut sink).is_err());
         drop(reader);
         assert_eq!(bad_archive.budget().used(), 0);
+    }
+
+    #[test]
+    fn seekable_archive_reports_unix_modes_and_symlinks() {
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let plain = zip::write::SimpleFileOptions::default().unix_permissions(0o644);
+        let exec = zip::write::SimpleFileOptions::default().unix_permissions(0o755);
+        writer.start_file("plain.txt", plain).unwrap();
+        writer.write_all(b"a").unwrap();
+        writer.start_file("bin/tool", exec).unwrap();
+        writer.write_all(b"b").unwrap();
+        writer.add_symlink("link", "../outside", zip::write::SimpleFileOptions::default()).unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        let limits = SeekableLimits { max_entries: 10, max_metadata_bytes: 16_384, max_total_bytes: 64 };
+        let mut archive = SeekableArchive::open(Cursor::new(bytes), limits).unwrap();
+        let plain_mode = archive.entry_unix_mode(0).unwrap().unwrap();
+        let exec_mode = archive.entry_unix_mode(1).unwrap().unwrap();
+        assert_eq!(plain_mode & 0o111, 0);
+        assert_eq!(exec_mode & 0o111, 0o111);
+        assert_eq!(archive.entry_is_symlink(0).unwrap(), Some(false));
+        assert_eq!(archive.entry_is_symlink(1).unwrap(), Some(false));
+        assert_eq!(archive.entry_is_symlink(2).unwrap(), Some(true));
+        assert_eq!(archive.entry_unix_mode(3).unwrap(), None);
+        assert_eq!(archive.entry_is_symlink(3).unwrap(), None);
     }
 
     #[test]
